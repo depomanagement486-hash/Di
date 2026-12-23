@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Driver Entry</title>
+<style>
+body{font:15px system-ui,sans-serif;background:#f4f6f8;color:#17212b;max-width:900px;margin:auto;padding:16px}
+section,form{background:#fff;border:1px solid #c9d2db;border-radius:10px;padding:16px;margin-bottom:16px}
+#g{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px}
+label{display:grid;gap:4px;font-size:13px;align-content:start}
+input,select{width:100%;box-sizing:border-box;padding:8px;border:1px solid #c9d2db;border-radius:6px;font:inherit}
+button{padding:10px 18px;border:0;border-radius:6px;background:#0b6b5c;color:#fff;font:inherit;cursor:pointer;margin-top:14px}
+button:disabled{opacity:.4}
+img{max-height:90px;max-width:100%;justify-self:start}
+#msg{position:sticky;bottom:0;background:#17212b;color:#fff;padding:10px;border-radius:6px}
+</style>
+</head>
+<body>
+<h1>Driver Information Entry</h1>
+<section><label>Step 1: Upload your Excel file (.xlsm or .xlsx)<input type="file" id="xl" accept=".xlsm,.xlsx"></label></section>
+<form id="f">
+<b>Step 2: Enter driver details</b>
+<div id="g"></div>
+<button id="save" disabled>Save to Excel</button>
+</form>
+<section><b>Step 3: Download</b><br><button id="dl" disabled>Save complete Excel file</button></section>
+<div id="msg" role="status">Upload the Excel file to start.</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script>
+// ---- Excel writing (keeps existing rows, images and macros) ----
+const DATES=[6,7,19,20];
+const colName=i=>i<26?String.fromCharCode(65+i):"A"+String.fromCharCode(39+i);
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const rowRe=n=>new RegExp(`<row r="${n}"(?: [^>]*?)?(?:/>|>[\\s\\S]*?</row>)`);
+function lastDataRow(xml){
+  let last=1;
+  for(const m of xml.matchAll(/<c r="[BE](\d+)"[^>]*?(?:\/>|>([\s\S]*?)<\/c>)/g))
+    if(m[2]&&/<(v|is)>/.test(m[2])) last=Math.max(last,+m[1]);
+  return last;
+}
+async function appendDriver(zip,values,images){
+  const sheetPath="xl/worksheets/sheet1.xml";
+  let xml=await zip.file(sheetPath).async("string");
+  const last=lastDataRow(xml), n=last+1;
+  const above=(xml.match(rowRe(last))||[""])[0];
+  const style=i=>{const m=above.match(new RegExp(`<c r="${colName(i)}${last}"[^>]*? s="(\\d+)"`));return m?` s="${m[1]}"`:""};
+  let cells="";
+  for(let i=0;i<32;i++){
+    const ref=colName(i)+n, v=i===0?n-1:(values[i]||"");
+    const s=style(DATES.includes(i)?7:i);
+    if(v==="") cells+=`<c r="${ref}"${s}/>`;
+    else if(DATES.includes(i)) cells+=`<c r="${ref}"${s}><v>${Date.parse(v)/864e5+25569}</v></c>`;
+    else if(i===0||i===23) cells+=`<c r="${ref}"${s}><v>${+v}</v></c>`;
+    else cells+=`<c r="${ref}"${s} t="inlineStr"><is><t>${esc(v)}</t></is></c>`;
+  }
+  const row=`<row r="${n}" ht="80" customHeight="1">${cells}</row>`;
+  if(rowRe(n).test(xml)) xml=xml.replace(rowRe(n),()=>row);
+  else{
+    const next=[...xml.matchAll(/<row r="(\d+)"/g)].find(m=>+m[1]>n);
+    const at=next?next.index:xml.indexOf("</sheetData>");
+    xml=xml.slice(0,at)+row+xml.slice(at);
+  }
+  xml=xml.replace(/<dimension ref="A1:([A-Z]+)(\d+)"\/>/,(m,c,r)=>`<dimension ref="A1:${c}${Math.max(+r,n)}"/>`);
+  zip.file(sheetPath,xml);
+
+  const cols=Object.keys(images);
+  if(!cols.length) return n;
+  const dPath="xl/drawings/drawing1.xml", rPath="xl/drawings/_rels/drawing1.xml.rels";
+  if(!zip.file(dPath)) throw new Error("This file has no picture layer. Use your original workbook.");
+  let d=await zip.file(dPath).async("string"), rels=await zip.file(rPath).async("string");
+  let id=Math.max(0,...[...d.matchAll(/<xdr:cNvPr [^>]*?id="(\d+)"/g)].map(m=>+m[1]));
+  for(const col of cols){
+    id++;
+    const name=`driver_${n}_${col}_${id}.jpeg`, rid="rIdDrv"+id;
+    zip.file("xl/media/"+name,images[col],{base64:true});
+    rels=rels.replace("</Relationships>",`<Relationship Id="${rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/${name}"/></Relationships>`);
+    const pt=(tag,c,r,off)=>`<xdr:${tag}><xdr:col>${c}</xdr:col><xdr:colOff>${off}</xdr:colOff><xdr:row>${r}</xdr:row><xdr:rowOff>${off}</xdr:rowOff></xdr:${tag}>`;
+    d=d.replace("</xdr:wsDr>",`<xdr:twoCellAnchor editAs="twoCell">${pt("from",+col,n-1,20000)}${pt("to",+col+1,n,0)}<xdr:pic><xdr:nvPicPr><xdr:cNvPr id="${id}" name="Picture ${id}"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:embed="${rid}"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>`);
+  }
+  zip.file(dPath,d); zip.file(rPath,rels);
+  let ct=await zip.file("[Content_Types].xml").async("string");
+  if(!ct.includes('Extension="jpeg"')) ct=ct.replace("</Types>",'<Default Extension="jpeg" ContentType="image/jpeg"/></Types>');
+  zip.file("[Content_Types].xml",ct);
+  return n;
+}
+</script>
+<script>
+// ---- Page ----
+const H=["S. No.","Emp Code","Depot Code","Vendor's Name","Driver's Name","Father's Name","DOB","DOJ","Blood Group","Mobile No.","Contact Person Name","Contact Person Number","Address","Qualification","Experience","Aadhar No.","Badge No.","Driving License","DL Type","DL Valid From","DL Valid to","Police Verification No.","Medical Verification No.","Accident Count","Disciplinary Action","Black listed","Remarks","Active","Action","Photo","DL Image","Aadhar Image"];
+const DEF={2:"KARIMNAGAR DEPOT-2",3:"Chakra E - Trans",13:"SSC"};
+const SEL={8:["","A+","A-","B+","B-","AB+","AB-","o+","o-"],25:["","NO","YES"],27:["ACTIVE","INACTIVE"]};
+const LIMIT=44*1024, $=id=>document.getElementById(id), say=t=>$("msg").textContent=t;
+let zip=null, fileName="", images={}, busy=0, unsaved=false;
+
+H.forEach((h,i)=>{
+  if(!i) return;
+  const label=document.createElement("label"); label.textContent=h;
+  const c=document.createElement(SEL[i]?"select":"input"); c.name="c"+i; label.append(c);
+  if(SEL[i]) SEL[i].forEach(v=>c.add(new Option(v,v)));
+  else if(i>28){
+    c.type="file"; c.accept="image/*";
+    const info=document.createElement("span"), pv=document.createElement("img"); pv.hidden=true; pv.alt=h; label.append(info,pv);
+    c.onchange=async()=>{
+      delete images[i]; pv.hidden=true; info.textContent="";
+      const file=c.files[0]; if(!file) return;
+      busy++; info.textContent="Converting…";
+      try{
+        const r=await shrink(file);
+        images[i]=r.url.split(",")[1]; pv.src=r.url; pv.hidden=false;
+        info.textContent=`${(file.size/1024).toFixed(0)} KB → ${(r.size/1024).toFixed(1)} KB`;
+      }catch(e){c.value=""; info.textContent="Cannot read this image. Use JPG or PNG."}
+      busy--;
+    };
+  }else{
+    c.type=DATES.includes(i)?"date":i===23?"number":"text";
+    if([9,11].includes(i)){c.pattern="\\d{10}"; c.title="Enter 10 digits"}
+    if(i===15){c.pattern="\\d{12}"; c.title="Enter 12 digits"}
+    c.defaultValue=DEF[i]||""; c.required=i===1||i===4;
+  }
+  $("g").append(label);
+});
+
+async function shrink(file){
+  const url=URL.createObjectURL(file), im=new Image(); im.src=url;
+  try{await im.decode()}finally{URL.revokeObjectURL(url)}
+  let s=Math.min(1,1600/Math.max(im.width,im.height));
+  const cv=document.createElement("canvas"), x=cv.getContext("2d");
+  for(;;){
+    cv.width=Math.max(1,im.width*s|0); cv.height=Math.max(1,im.height*s|0);
+    x.fillStyle="#fff"; x.fillRect(0,0,cv.width,cv.height); x.drawImage(im,0,0,cv.width,cv.height);
+    for(const q of [.85,.7,.55,.45]){
+      const u=cv.toDataURL("image/jpeg",q), size=Math.floor((u.length-u.indexOf(",")-1)*3/4);
+      if(size<=LIMIT) return {url:u,size};
+    }
+    s*=.85;
+  }
+}
+
+$("xl").onchange=async e=>{
+  const file=e.target.files[0]; if(!file) return;
+  if(unsaved){say("Download the current file first, then reload the page to open another."); return}
+  try{
+    zip=await JSZip.loadAsync(file); fileName=file.name;
+    const xml=await zip.file("xl/worksheets/sheet1.xml").async("string");
+    $("save").disabled=$("dl").disabled=false;
+    say(`Loaded ${file.name}. Next driver goes in row ${lastDataRow(xml)+1}.`);
+  }catch(err){zip=null; $("save").disabled=$("dl").disabled=true; say("Could not open this Excel file.")}
+};
+
+$("f").onsubmit=async e=>{
+  e.preventDefault();
+  if(busy){say("Please wait, images are still converting."); return}
+  $("save").disabled=true;
+  try{
+    const values=H.map((h,i)=>i&&i<29?e.target.elements["c"+i].value.trim():"");
+    const row=await appendDriver(zip,values,images);
+    unsaved=true; e.target.reset(); images={};
+    e.target.querySelectorAll("img").forEach(p=>{p.hidden=true; p.previousSibling.textContent=""});
+    say(`Saved in row ${row}. Add the next driver or download the complete file.`);
+  }catch(err){say("Not saved: "+err.message)}
+  $("save").disabled=false;
+};
+
+$("dl").onclick=async()=>{
+  const blob=await zip.generateAsync({type:"blob",compression:"DEFLATE"});
+  const a=document.createElement("a"); a.href=URL.createObjectURL(blob); a.download=fileName; a.click();
+  unsaved=false; say("Complete Excel file downloaded.");
+};
+onbeforeunload=e=>{if(unsaved) e.preventDefault()};
+</script>
+</body>
+</html>
